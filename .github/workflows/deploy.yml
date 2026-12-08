@@ -1,0 +1,99 @@
+# Build a project's images, push them to ghcr.io and hand the deploy to the
+# server's deploy-gate. Contract: infra README; usage: this repo's README.
+name: deploy
+
+on:
+  workflow_call:
+    inputs:
+      project: { type: string, required: true }
+      images: { type: string, required: true } # JSON: [{name, context, file?, target?, args?}]
+    secrets:
+      DEPLOY_HOST: { required: true }
+      DEPLOY_PORT: { required: true }
+      DEPLOY_KEY: { required: true }
+      DEPLOY_KNOWN_HOSTS: { required: true }
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  deploy:
+    runs-on: ubuntu-24.04
+    # Held from the build to the gate's answer: two deploys of a project never overlap.
+    concurrency: deploy-${{ inputs.project }}
+    env:
+      PROJECT: ${{ inputs.project }}
+      TAG: ${{ github.sha }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+
+      - name: Write bake file
+        shell: bash
+        env:
+          IMAGES: ${{ inputs.images }}
+          PREFIX: ghcr.io/${{ github.repository_owner }}/${{ inputs.project }}
+        run: |
+          jq --arg prefix "${PREFIX,,}" '{
+              group: {default: {targets: map(.name)}},
+              target: (map({key: .name, value: {
+                  target, args,
+                  context: "\(env.GITHUB_WORKSPACE)/\(.context)",
+                  dockerfile: (.file // "Dockerfile"),
+                  platforms: ["linux/amd64"],
+                  tags: ["\($prefix)-\(.name):\(env.TAG)"],
+                  "cache-from": ["type=gha,scope=\(.name)"],
+                  "cache-to": ["type=gha,mode=max,scope=\(.name)"]
+              } | with_entries(select(.value != null))}) | from_entries)
+          }' <<<"$IMAGES" >"$RUNNER_TEMP/bake.json"
+
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with: { registry: ghcr.io, username: "${{ github.actor }}", password: "${{ github.token }}" }
+      # A re-run (rollback) deploys the images already pushed for this commit
+      # instead of rebuilding them on newer base images.
+      - name: Find missing images
+        id: missing
+        shell: bash
+        run: |
+          missing=()
+          while read -r name image; do
+              if out=$(docker buildx imagetools inspect "$image" 2>&1); then
+                  echo "exists: $image"
+              elif grep -qiE 'not found|name_unknown|manifest_unknown' <<<"$out"; then
+                  missing+=("$name")
+              else
+                  echo "::error::cannot check $image: $out"
+                  exit 1
+              fi
+          done < <(jq -r '.target | to_entries[] | "\(.key) \(.value.tags[0])"' "$RUNNER_TEMP/bake.json")
+          (IFS=,; echo "targets=${missing[*]}") >>"$GITHUB_OUTPUT"
+      - if: steps.missing.outputs.targets
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - if: steps.missing.outputs.targets
+        uses: docker/bake-action@59cb1203cd42bcefd40a1b6d73b589e48c86040e # v7.5.0
+        with:
+          source: .
+          files: ${{ runner.temp }}/bake.json
+          targets: ${{ steps.missing.outputs.targets }}
+          push: true
+
+      # Only this step gets the secrets as inputs; it deletes the key and known_hosts files on exit.
+      - name: Deploy
+        shell: bash
+        env:
+          DEPLOY_HOST: ${{ secrets.DEPLOY_HOST }}
+          DEPLOY_PORT: ${{ secrets.DEPLOY_PORT }}
+          DEPLOY_KEY: ${{ secrets.DEPLOY_KEY }}
+          DEPLOY_KNOWN_HOSTS: ${{ secrets.DEPLOY_KNOWN_HOSTS }}
+        run: |
+          umask 077
+          trap 'rm -f "$RUNNER_TEMP/key" "$RUNNER_TEMP/known_hosts"' EXIT
+          printf '%s\n' "$DEPLOY_KEY" >"$RUNNER_TEMP/key"
+          printf '%s\n' "$DEPLOY_KNOWN_HOSTS" >"$RUNNER_TEMP/known_hosts"
+          files=(docker-compose.prod.yml)
+          git cat-file -e "$TAG:deploy/remote.sh" 2>/dev/null && files+=(deploy/remote.sh)
+          git archive --format=tar "$TAG" "${files[@]}" |
+              ssh -p "$DEPLOY_PORT" -i "$RUNNER_TEMP/key" -o BatchMode=yes \
+                  -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$RUNNER_TEMP/known_hosts" \
+                  "deploy@$DEPLOY_HOST" deploy "$PROJECT" "$TAG"
