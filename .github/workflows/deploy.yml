@@ -1,0 +1,153 @@
+# Build a project's images, push them to ghcr.io and hand the deploy to the
+# server's deploy-gate. The contract with the gate is in the infra README
+# ("Как подключить проект", "deploy-gate"); usage is in this repo's README.
+name: deploy
+
+on:
+  workflow_call:
+    inputs:
+      project:
+        description: Project name on the server, the folder /srv/projects/<project>.
+        type: string
+        required: true
+      images:
+        description: >-
+          JSON array of images to build, each
+          {"name", "context", "file"?, "target"?, "args"?}.
+          Pushed as ghcr.io/<owner>/<project>-<name>:<commit SHA>.
+        type: string
+        required: true
+    secrets:
+      DEPLOY_HOST:
+        required: true
+      DEPLOY_PORT:
+        required: true
+      DEPLOY_KEY:
+        required: true
+      DEPLOY_KNOWN_HOSTS:
+        required: true
+
+permissions:
+  contents: read
+  packages: write
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  deploy:
+    runs-on: ubuntu-24.04
+    # Held from the build to the gate's answer, so an older run never
+    # deploys over a newer one. The gate also locks on its side.
+    concurrency:
+      group: deploy-${{ inputs.project }}
+      cancel-in-progress: false
+    env:
+      PROJECT: ${{ inputs.project }}
+      IMAGES: ${{ inputs.images }}
+      TAG: ${{ github.sha }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Check inputs
+        run: |
+          if [[ ! $PROJECT =~ ^[a-z0-9][a-z0-9-]{0,62}$ ]]; then
+              echo "::error::project '$PROJECT' must match ^[a-z0-9][a-z0-9-]{0,62}$"
+              exit 1
+          fi
+          if ! jq -e '
+              type == "array" and length > 0
+              and all(.[];
+                  type == "object"
+                  and (keys - ["name", "context", "file", "target", "args"]) == []
+                  and (.name | type == "string" and test("^[a-z0-9][a-z0-9-]*$"))
+                  and (.context | type == "string")
+                  and ((.file // "") | type == "string")
+                  and ((.target // "") | type == "string")
+                  and ((.args // {}) | type == "object" and all(.[]; type == "string")))
+              and (map(.name) | unique | length) == length
+          ' <<<"$IMAGES" >/dev/null; then
+              echo '::error::images must be a non-empty JSON array of {"name", "context", "file"?, "target"?, "args"?} with unique lowercase names; args values are strings'
+              exit 1
+          fi
+          if ! git cat-file -e "$TAG:docker-compose.prod.yml" 2>/dev/null; then
+              echo "::error::docker-compose.prod.yml is missing in $TAG"
+              exit 1
+          fi
+
+      - name: Write bake file
+        env:
+          PREFIX: ghcr.io/${{ github.repository_owner }}/${{ inputs.project }}
+          SOURCE: ${{ github.server_url }}/${{ github.repository }}
+        run: |
+          jq --arg prefix "${PREFIX,,}" --arg tag "$TAG" --arg source "$SOURCE" '{
+              group: {default: {targets: map(.name)}},
+              target: (map({key: .name, value: ({
+                  context: .context,
+                  dockerfile: (.file // "Dockerfile"),
+                  platforms: ["linux/amd64"],
+                  tags: ["\($prefix)-\(.name):\($tag)"],
+                  labels: {
+                      "org.opencontainers.image.source": $source,
+                      "org.opencontainers.image.revision": $tag
+                  },
+                  "cache-from": ["type=gha,scope=\(.name)"],
+                  "cache-to": ["type=gha,mode=max,scope=\(.name)"]
+              }
+              + (if .target then {target: .target} else {} end)
+              + (if .args then {args: .args} else {} end))}) | from_entries)
+          }' <<<"$IMAGES" >.deploy-bake.json
+          cat .deploy-bake.json
+
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Build and push images
+        uses: docker/bake-action@59cb1203cd42bcefd40a1b6d73b589e48c86040e # v7.5.0
+        with:
+          source: .
+          files: .deploy-bake.json
+          push: true
+
+      # The secrets reach only this step: no third-party code sees the key.
+      - name: Deploy
+        env:
+          DEPLOY_HOST: ${{ secrets.DEPLOY_HOST }}
+          DEPLOY_PORT: ${{ secrets.DEPLOY_PORT }}
+          DEPLOY_KEY: ${{ secrets.DEPLOY_KEY }}
+          DEPLOY_KNOWN_HOSTS: ${{ secrets.DEPLOY_KNOWN_HOSTS }}
+        run: |
+          umask 077
+          ssh_dir=$RUNNER_TEMP/deploy-ssh
+          mkdir -p "$ssh_dir"
+          printf '%s\n' "$DEPLOY_KEY" >"$ssh_dir/key"
+          printf '%s\n' "$DEPLOY_KNOWN_HOSTS" >"$ssh_dir/known_hosts"
+
+          files=(docker-compose.prod.yml)
+          if git cat-file -e "$TAG:deploy/remote.sh" 2>/dev/null; then
+              files+=(deploy/remote.sh)
+          fi
+          echo "Deploying $PROJECT $TAG with: ${files[*]}"
+
+          git archive --format=tar "$TAG" "${files[@]}" |
+              ssh -p "$DEPLOY_PORT" -i "$ssh_dir/key" \
+                  -o IdentitiesOnly=yes \
+                  -o BatchMode=yes \
+                  -o StrictHostKeyChecking=yes \
+                  -o UserKnownHostsFile="$ssh_dir/known_hosts" \
+                  -o GlobalKnownHostsFile=/dev/null \
+                  -o ServerAliveInterval=30 \
+                  -o ServerAliveCountMax=4 \
+                  "deploy@$DEPLOY_HOST" deploy "$PROJECT" "$TAG"
+
+      - name: Remove the deploy key
+        if: always()
+        run: rm -rf "$RUNNER_TEMP/deploy-ssh"
