@@ -32,9 +32,12 @@ jobs:
       project: pibblechess
       images: |
         [
-          {"name": "web", "context": "backend", "target": "web"},
-          {"name": "app", "context": "backend", "target": "prod"},
-          {"name": "engine", "context": "backend", "target": "engine"},
+          {"name": "web", "context": "backend", "target": "web",
+           "contexts": {"caddy": "docker/caddy"}},
+          {"name": "app", "context": "backend", "target": "prod",
+           "contexts": {"openings": "frontend/src/lib/openings/data"}},
+          {"name": "engine", "context": "backend", "target": "engine",
+           "contexts": {"openings": "frontend/src/lib/openings/data"}},
           {"name": "frontend", "context": "frontend", "target": "prod",
            "args": {"SITE_URL": "https://pibblechess.com"}}
         ]
@@ -56,6 +59,8 @@ jobs:
   - `target`: стадия Dockerfile;
   - `args`: build-args, объект строк. Попадают в образ, поэтому только
     несекретные значения.
+  - `contexts`: именованные контексты сборки (`COPY --from=<имя>`), объект
+    «имя: папка относительно корня репозитория».
 
 Каждый образ уходит в `ghcr.io/<владелец>/<project>-<name>:<полный SHA
 коммита>`, только `linux/amd64`. В `docker-compose.prod.yml` проекта он

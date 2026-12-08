@@ -6,7 +6,7 @@ on:
   workflow_call:
     inputs:
       project: { type: string, required: true }
-      images: { type: string, required: true } # JSON: [{name, context, file?, target?, args?}]
+      images: { type: string, required: true } # JSON: [{name, context, file?, target?, args?, contexts?}]
     secrets:
       DEPLOY_HOST: { required: true }
       DEPLOY_PORT: { required: true }
@@ -40,6 +40,7 @@ jobs:
               target: (map({key: .name, value: {
                   target, args,
                   context: "\(env.GITHUB_WORKSPACE)/\(.context)",
+                  contexts: (.contexts // null | if . then map_values("\(env.GITHUB_WORKSPACE)/\(.)") else . end),
                   dockerfile: (.file // "Dockerfile"),
                   platforms: ["linux/amd64"],
                   tags: ["\($prefix)-\(.name):\(env.TAG)"],
