@@ -78,7 +78,7 @@ jobs:
           targets: ${{ steps.missing.outputs.targets }}
           push: true
 
-      # Only this step gets the secrets as inputs; it deletes the key file on exit.
+      # Only this step gets the secrets as inputs; it deletes the key and known_hosts files on exit.
       - name: Deploy
         shell: bash
         env:
@@ -88,7 +88,7 @@ jobs:
           DEPLOY_KNOWN_HOSTS: ${{ secrets.DEPLOY_KNOWN_HOSTS }}
         run: |
           umask 077
-          trap 'rm -f "$RUNNER_TEMP/key"' EXIT
+          trap 'rm -f "$RUNNER_TEMP/key" "$RUNNER_TEMP/known_hosts"' EXIT
           printf '%s\n' "$DEPLOY_KEY" >"$RUNNER_TEMP/key"
           printf '%s\n' "$DEPLOY_KNOWN_HOSTS" >"$RUNNER_TEMP/known_hosts"
           files=(docker-compose.prod.yml)
