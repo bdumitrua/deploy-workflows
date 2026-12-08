@@ -67,8 +67,7 @@ jobs:
 
 ## Что делает workflow
 
-1. Берёт коммит запуска (`github.sha`) и проверяет входы и наличие
-   `docker-compose.prod.yml` в коммите.
+1. Берёт коммит запуска (`github.sha`).
 2. Входит в ghcr.io через `GITHUB_TOKEN`.
 3. Собирает все образы параллельно (`docker buildx bake`, кэш в кэше
    GitHub Actions) и пушит их с тегом SHA.
