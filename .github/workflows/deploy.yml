@@ -55,14 +55,27 @@ jobs:
         id: missing
         shell: bash
         run: |
-          for image in $(jq -r '.target[].tags[0]' .deploy-bake.json); do
-              docker buildx imagetools inspect "$image" >/dev/null 2>&1 || echo "build=true" >>"$GITHUB_OUTPUT"
-          done
-      - if: steps.missing.outputs.build
+          missing=()
+          while read -r name image; do
+              if out=$(docker buildx imagetools inspect "$image" 2>&1); then
+                  echo "exists: $image"
+              elif grep -qiE 'not found|name_unknown|manifest_unknown' <<<"$out"; then
+                  missing+=("$name")
+              else
+                  echo "::error::cannot check $image: $out"
+                  exit 1
+              fi
+          done < <(jq -r '.target | to_entries[] | "\(.key) \(.value.tags[0])"' .deploy-bake.json)
+          (IFS=,; echo "targets=${missing[*]}") >>"$GITHUB_OUTPUT"
+      - if: steps.missing.outputs.targets
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
-      - if: steps.missing.outputs.build
+      - if: steps.missing.outputs.targets
         uses: docker/bake-action@59cb1203cd42bcefd40a1b6d73b589e48c86040e # v7.5.0
-        with: { source: ., files: .deploy-bake.json, push: true }
+        with:
+          source: .
+          files: .deploy-bake.json
+          targets: ${{ steps.missing.outputs.targets }}
+          push: true
 
       # The secrets reach only this step: no third-party code sees the key.
       - name: Deploy

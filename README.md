@@ -69,9 +69,10 @@ jobs:
 
 1. Берёт коммит запуска (`github.sha`).
 2. Входит в ghcr.io через `GITHUB_TOKEN`.
-3. Если в ghcr.io уже есть все образы с этим SHA (повторный запуск),
-   ничего не собирает. Иначе собирает все образы параллельно
-   (`docker buildx bake`, кэш в кэше GitHub Actions) и пушит их с тегом SHA.
+3. Собирает и пушит с тегом SHA только те образы, которых с этим тегом
+   ещё нет в ghcr.io: повторный запуск ничего не пересобирает. Сборка идёт
+   параллельно (`docker buildx bake`, кэш в кэше GitHub Actions). Если
+   ghcr.io ответил непонятной ошибкой, запуск падает, а не собирает заново.
 4. Собирает несжатый tar из того же коммита (`git archive`):
    `docker-compose.prod.yml` и deploy/remote.sh, если он есть.
 5. `ssh -p $DEPLOY_PORT deploy@$DEPLOY_HOST deploy <project> <sha>`,
