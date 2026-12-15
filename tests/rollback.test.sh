@@ -26,7 +26,7 @@ cut_run "- name: Open the revert PR" >"$work/revert.sh"
 }
 
 # Fake gh. api: run history ($FIX/runs.json), rolled-back tags ($FIX/tags.json), commit lookup.
-# pr list: $WORK/prs, one "head state url" per line. pr create: appends a line, saves its arguments.
+# pr list: the PRs in $WORK/prs.json from that head. pr create: adds an open one, saves its arguments.
 mkdir "$work/bin"
 cat >"$work/bin/gh" <<'EOF'
 #!/usr/bin/env bash
@@ -48,12 +48,18 @@ if [[ $1 == api ]]; then
     esac
     exit
 fi
-head=$(sed -n 's/.* --head \([^ ]*\) .*/\1/p' <<<" $* ")
-case $2 in
-    list) [[ -f $WORK/prs ]] && awk -v h="$head" '$1 == h { print $2, $3; exit }' "$WORK/prs"; exit 0 ;;
+verb=$2 args=("$@")
+for i in "${!args[@]}"; do
+    [[ ${args[i]} == --head ]] && head=${args[i + 1]}
+    [[ ${args[i]} == --title ]] && title=${args[i + 1]}
+done
+[[ -f $WORK/prs.json ]] || echo '[]' >"$WORK/prs.json"
+case $verb in
+    list) jq --arg h "$head" '[.[] | select(.head == $h) | {state, title, url}]' "$WORK/prs.json" ;;
     create)
         [[ -f $WORK/refuse ]] && exit 1
-        echo "$head OPEN https://example.test/pr/1" >>"$WORK/prs"
+        jq --arg h "$head" --arg t "$title" '. + [{head: $h, state: "OPEN", title: $t, url: "https://example.test/pr/\(length + 1)"}]' \
+            "$WORK/prs.json" >"$WORK/prs.new" && mv "$WORK/prs.new" "$WORK/prs.json"
         printf '%s\n' "$@" >"$WORK/created" ;;
 esac
 EOF
@@ -86,13 +92,13 @@ plan() { # name, to, rolled-back shas, expected ("refused: <text>" or "<bad> <go
     printf '%s\n' "$@" | jq -s '{workflow_runs: .}' >"$FIX/runs.json"
     tr " " "\n" <<<"$tags" | jq -R 'select(. != "") | {ref: "refs/tags/rolled-back/\(.)"}' | jq -s . >"$FIX/tags.json"
     : >"$FIX/out"
-    if (cd "$FIX" && PATH=$work/bin:$PATH TO=$to WORKFLOW=deploy.yml GITHUB_REPOSITORY=o/r \
+    if (cd "$FIX" && PATH=$work/bin:$PATH TO=$to GITHUB_REPOSITORY=o/r \
         GITHUB_OUTPUT=$FIX/out GITHUB_STEP_SUMMARY=/dev/null bash -eo pipefail "$work/plan.sh") >"$work/log" 2>&1; then
         got="$(sed -n 's/^bad=//p' "$FIX/out") $(sed -n 's/^good=//p' "$FIX/out") $(sed -n 's/^undone=//p' "$FIX/out")"
     else
         got="refused: $(sed -n 's/^::error:://p' "$work/log")"
     fi
-    [[ $got == "$want"* ]]
+    if [[ $want == refused:* ]]; then [[ $got == "$want"* ]]; else [[ $got == "$want" ]]; fi
     result "$name (got: $got)" $?
 }
 
@@ -125,45 +131,56 @@ plan "ROLL-10 a second run plans the same" "" "$X" "$X $G $X" "$F1" "$G2" "$X3"
 g() { git -C "$work/clone" "$@"; }
 remote() { git -C "$work/origin.git" "$@"; }
 commit() { # file content message → sha
+    mkdir -p "$(dirname "$work/clone/$1")"
     printf '%s\n' "$2" >"$work/clone/$1"
     g add "$1" && g commit -qm "$3" && g rev-parse HEAD
 }
-fresh() { # main: base, G (good), two feature commits, X (bad)
-    rm -rf "$work/origin.git" "$work/clone" "$work/prs" "$work/created" "$work/refuse"
+fresh() { # main: F (base), G (good), two feature commits, X (bad)
+    rm -rf "$work/origin.git" "$work/clone" "$work/prs.json" "$work/created" "$work/refuse"
     git init -q --bare -b main "$work/origin.git"
     git clone -q "$work/origin.git" "$work/clone" 2>/dev/null
     g config user.name test && g config user.email test@example.test
-    commit a.txt 1 base >/dev/null
+    F=$(commit a.txt 1 base)
     G=$(commit b.txt 1 "good release")
     commit a.txt 2 "feature part 1" >/dev/null
     X=$(commit c.txt new "feature part 2")
     g push -q origin main
 }
-revert() { # [good]: runs the step on main; returns its status
+push_main() { g push -q origin main; }
+pr_branch() { echo "rollback/${X:0:12}"; }
+revert() { # [good]: runs the step on a fresh view of main, like a new job; returns its status
     g switch -q main
+    g branch -q -D "$(pr_branch)" 2>/dev/null
     (cd "$work/clone" && PATH=$work/bin:$PATH BAD=$X GOOD=${1:-$G} BRANCH=main GITHUB_REPOSITORY=o/r \
         bash -eo pipefail "$work/revert.sh") >"$work/log" 2>&1
 }
-pr_branch() { echo "rollback/${X:0:12}"; }
+merge_pr() { # the PR branch becomes main, as a merge would leave it
+    remote branch -q -f main "$(pr_branch)" && remote branch -q -D "$(pr_branch)"
+    g fetch -q origin && g switch -q main && g reset -q --hard origin/main
+}
 same() { [[ $1 == "$2" ]]; }
+prs() { jq length "$work/prs.json"; }
 
 fresh
 revert
 result "ROLL-8 the step succeeds" $?
 same "$(remote rev-parse "$(pr_branch)^{tree}")" "$(g rev-parse "$G^{tree}")"
 result "ROLL-8 the PR branch has the good release's files" $?
-remote log -1 --format=%B "$(pr_branch)" | grep -qx "Rollback-of: $X"
-result "ROLL-8 the commit carries the trailer" $?
+same "$(remote rev-list --count "main..$(pr_branch)")" 1
+result "ROLL-8 the PR branch is one commit on top of the deploy branch" $?
+remote log -1 --format=%B "$(pr_branch)" | grep -qx "Rollback-of: $X" &&
+    remote log -1 --format=%B "$(pr_branch)" | grep -qx "Rollback-to: $G"
+result "ROLL-8 the commit carries both trailers" $?
 grep -qx main "$work/created" && grep -q "feature part 1" "$work/created"
 result "ROLL-8 the PR goes into the deploy branch and lists the commits" $?
 revert
 result "ROLL-10 a second run succeeds" $?
-same "$(wc -l <"$work/prs" | tr -d " ")" 1
+same "$(prs)" 1
 result "ROLL-10 a second run opens no second PR" $?
 
 fresh
 commit d.txt later "after the release" >/dev/null
-g push -q origin main
+push_main
 revert
 result "ROLL-8 commits after the bad release: the step succeeds" $?
 [[ $(remote show "$(pr_branch):d.txt") == later && $(remote show "$(pr_branch):a.txt") == 1 ]] &&
@@ -172,29 +189,63 @@ result "ROLL-8 commits after the bad release stay, the rest is reverted" $?
 
 fresh
 commit a.txt 3 "the same line again" >/dev/null
-g push -q origin main
-! revert && grep -q "revert main by hand" "$work/log" && ! remote rev-parse -q --verify "$(pr_branch)" >/dev/null
+push_main
+! revert && grep -q "revert main by hand: git diff --binary $X $G" "$work/log" &&
+    ! remote rev-parse -q --verify "$(pr_branch)" >/dev/null
 result "ROLL-9 a later change to the same lines: fails, says how, pushes nothing" $?
 
 fresh
 revert
-remote branch -q -f main "$(pr_branch)" && remote branch -q -D "$(pr_branch)" && : >"$work/prs"
-g fetch -q origin && g switch -q main && g reset -q --hard origin/main
-revert && grep -q "already reverts" "$work/log"
+merge_pr
+revert && grep -q "already reverts $X to $G" "$work/log" && same "$(prs)" 1
 result "ROLL-10 the branch already holds the revert: nothing to do" $?
+
+fresh
+g diff --binary "$X" "$G" | g apply --index && g commit -qm "revert by hand" && push_main
+revert && grep -q "has these changes reverted already" "$work/log" && same "$(prs)" 0
+result "ROLL-10 a revert made by hand: nothing to do" $?
 
 fresh
 touch "$work/refuse"
 ! revert && grep -q "Allow GitHub Actions" "$work/log"
 result "ROLL-11 a refused PR names the setting" $?
 rm "$work/refuse"
-g switch -q main && g branch -q -D "$(pr_branch)"
-revert && [[ -f $work/created ]]
+revert && same "$(prs)" 1
 result "ROLL-11 re-running the job opens the PR" $?
 
 fresh
-revert "$X" && grep -q "nothing to revert" "$work/log" && [[ ! -f $work/created ]]
+revert "$X" && grep -q "nothing to revert" "$work/log" && same "$(prs)" 0
 result "ROLL-12 the same files: no PR" $?
+
+fresh
+X=$(commit .github/workflows/w.yml v2 "change a workflow")
+push_main
+revert
+result "ROLL-13 a workflow file in the range: the step succeeds" $?
+same "$(remote show "$(pr_branch):.github/workflows/w.yml")" v2 && same "$(remote show "$(pr_branch):a.txt")" 1
+result "ROLL-13 workflow files stay, the rest is reverted" $?
+grep -q "Files in \`.github/workflows\` are left as they are" "$work/created"
+result "ROLL-13 the PR says workflow files are left" $?
+
+fresh
+G=$X X=$(commit .github/workflows/w.yml v2 "only a workflow")
+push_main
+revert && grep -q "nothing to revert" "$work/log" && same "$(prs)" 0
+result "ROLL-13 only workflow files changed: no PR" $?
+
+fresh
+revert
+merge_pr
+! revert "$F" && grep -q "already reverts $X to $G; .*git diff --binary $G $F" "$work/log" && same "$(prs)" 1
+result "ROLL-14 merged revert to another release: fails with the rest by hand" $?
+
+fresh
+revert
+! revert "$F" && grep -q "close it and re-run this job" "$work/log" && same "$(prs)" 1
+result "ROLL-14 open PR to another release: fails, no second PR" $?
+jq 'map(.state = "CLOSED")' "$work/prs.json" >"$work/prs.new" && mv "$work/prs.new" "$work/prs.json"
+revert "$F" && same "$(prs)" 2 && same "$(remote rev-parse "$(pr_branch)^{tree}")" "$(g rev-parse "$F^{tree}")"
+result "ROLL-14 that PR closed: a new PR to the new release" $?
 
 echo "rollback: $passed passed, $failed failed"
 ((failed == 0))

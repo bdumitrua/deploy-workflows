@@ -9,8 +9,6 @@ on:
       project: { type: string, required: true }
       # Commit of an earlier successful deploy to go back to; empty: the release before the last deploy.
       to: { type: string, required: false, default: "" }
-      # The project's deploy workflow file: its run history says what was deployed.
-      deploy-workflow: { type: string, required: false, default: deploy.yml }
     secrets:
       DEPLOY_HOST: { required: true }
       DEPLOY_PORT: { required: true }
@@ -32,17 +30,16 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           TO: ${{ inputs.to }}
-          WORKFLOW: ${{ inputs.deploy-workflow }}
         run: |
           fail() {
               echo "::error::$*"
               exit 1
           }
           api() { gh api "repos/$GITHUB_REPOSITORY/$1" "${@:2}"; }
-          [[ $WORKFLOW =~ ^[A-Za-z0-9._-]+\.ya?ml$ ]] || fail "deploy-workflow must be a file name in .github/workflows"
+          workflow=deploy.yml # the project's deploy workflow: its run history says what was deployed
 
           # Every run of the deploy workflow, the latest attempt first (a re-run counts from its new start)
-          runs=$(api "actions/workflows/$WORKFLOW/runs?per_page=100" --paginate \
+          runs=$(api "actions/workflows/$workflow/runs?per_page=100" --paginate \
               --jq '.workflow_runs[] | {sha: .head_sha, branch: .head_branch, status, conclusion, started: .run_started_at}' |
               jq -s 'sort_by(.started) | reverse')
           [[ $(jq '[.[] | select(.status != "completed")] | length' <<<"$runs") == 0 ]] ||
@@ -50,7 +47,7 @@ jobs:
           # A failed run may have changed the server too; a cancelled or skipped one did not get there
           deployed=$(jq '[.[] | select(.conclusion == "success" or .conclusion == "failure")]' <<<"$runs")
           bad=$(jq -r '.[0].sha // empty' <<<"$deployed")
-          [[ -n $bad ]] || fail "$WORKFLOW has no finished deploy to roll back"
+          [[ -n $bad ]] || fail "$workflow has no finished deploy to roll back"
           branch=$(jq -r '.[0].branch' <<<"$deployed")
 
           # Releases an earlier rollback undid are never a target again
@@ -129,40 +126,60 @@ jobs:
               exit 1
           }
           head=rollback/${BAD:0:12}
-          by_hand="production already runs $GOOD; revert $BRANCH by hand: git diff $BAD $GOOD | git apply --3way"
+          title="revert: roll back to ${GOOD:0:7}"
+          # Workflow files stay: GitHub refuses a GITHUB_TOKEN push that changes them,
+          # and reverting them could remove the rollback button itself
+          paths=(-- . ':(exclude).github/workflows')
+          by_hand() { # from: the command that brings the branch from <from> to GOOD
+              echo "production already runs $GOOD; revert $BRANCH by hand:" \
+                  "git diff --binary $1 $GOOD -- . ':(exclude).github/workflows' | git apply --3way"
+          }
 
-          if [[ -n $(git log --format=%H --grep="^Rollback-of: $BAD$" HEAD) ]]; then
-              echo "$BRANCH already reverts $BAD"
+          # An earlier rollback of BAD: done if it went to GOOD; another target leaves the rest by hand
+          earlier=$(git log -1 --format=%B --grep="^Rollback-of: $BAD$" HEAD)
+          if [[ -n $earlier ]]; then
+              earlier_to=$(sed -n 's/^Rollback-to: //p' <<<"$earlier")
+              [[ $earlier_to == "$GOOD" ]] && echo "$BRANCH already reverts $BAD to $GOOD" && exit 0
+              fail "$BRANCH already reverts $BAD to ${earlier_to:-another release}; $(by_hand "${earlier_to:-$BAD}")"
+          fi
+          prs=$(gh pr list -R "$GITHUB_REPOSITORY" --head "$head" --state all --json state,title,url)
+          same=$(jq -r --arg t "$title" 'map(select(.title == $t)) | .[0].url // empty' <<<"$prs")
+          other=$(jq -r --arg t "$title" 'map(select(.title != $t and .state != "CLOSED")) | .[0].url // empty' <<<"$prs")
+          [[ -n $same ]] && echo "The revert PR exists: $same" && exit 0
+          [[ -z $other ]] || fail "$other reverts $BAD to another release: close it and re-run this job, or $(by_hand "$BAD")"
+          git merge-base --is-ancestor "$BAD" HEAD 2>/dev/null || fail "$BAD is no longer on $BRANCH: $(by_hand "$BAD")"
+          git merge-base --is-ancestor "$GOOD" "$BAD" || fail "$GOOD is not an ancestor of $BAD: $(by_hand "$BAD")"
+          if git diff --quiet "$GOOD" "$BAD" "${paths[@]}"; then
+              echo "$GOOD and $BAD differ in no file outside .github/workflows: nothing to revert"
               exit 0
           fi
-          pr=$(gh pr list -R "$GITHUB_REPOSITORY" --head "$head" --state all --json state,url --jq '.[0] // empty | "\(.state) \(.url)"')
-          if [[ -n $pr ]]; then
-              echo "The revert PR exists: $pr"
-              exit 0
-          fi
-          git merge-base --is-ancestor "$BAD" HEAD 2>/dev/null || fail "$BAD is no longer on $BRANCH: $by_hand"
-          git merge-base --is-ancestor "$GOOD" "$BAD" || fail "$GOOD is not an ancestor of $BAD: $by_hand"
-          if git diff --quiet "$GOOD" "$BAD"; then
-              echo "$GOOD and $BAD have the same files: nothing to revert"
+
+          # The patch applies backwards: the branch holds its result already (a revert done by hand)
+          if git diff --binary "$BAD" "$GOOD" "${paths[@]}" | git apply --reverse --check 2>/dev/null; then
+              echo "$BRANCH has these changes reverted already"
               exit 0
           fi
 
           # Reverse every change from GOOD to BAD on top of the branch; commits after BAD stay
           git switch -q -c "$head"
-          git diff --binary "$BAD" "$GOOD" | git apply --3way --index ||
-              fail "$BRANCH changed the same lines after $BAD: $by_hand"
+          git diff --binary "$BAD" "$GOOD" "${paths[@]}" | git apply --3way --index ||
+              fail "$BRANCH changed the same lines after $BAD: $(by_hand "$BAD")"
+          if git diff --cached --quiet; then
+              echo "$BRANCH has these changes reverted already"
+              exit 0
+          fi
           list=$(git log --no-merges --format='- %h %s' "$GOOD..$BAD")
-          title="revert: roll back to ${GOOD:0:7}"
           git -c user.name='github-actions[bot]' \
               -c user.email='41898282+github-actions[bot]@users.noreply.github.com' \
               commit -q -F - <<EOF
           $title
 
           Production was rolled back from $BAD to $GOOD.
-          This reverts what these commits changed:
+          This reverts what these commits changed outside .github/workflows:
           $list
 
           Rollback-of: $BAD
+          Rollback-to: $GOOD
           EOF
           # The branch belongs to this rollback: a retry after a failed PR step replaces it
           git push -q --force origin "$head"
@@ -173,6 +190,7 @@ jobs:
 
           $list
 
+          Files in \`.github/workflows\` are left as they are: GitHub does not let a workflow change them.
           Database migrations are not reverted. To bring these changes back later, revert this PR's commit and fix on top.
           No checks run here: GitHub starts no workflows for changes made with GITHUB_TOKEN."
           gh pr create -R "$GITHUB_REPOSITORY" --base "$BRANCH" --head "$head" --title "$title" --body "$body" ||
