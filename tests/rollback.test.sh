@@ -28,7 +28,8 @@ cut_run "- name: Open the revert PR" >"$work/revert.sh"
 # Fake gh api: run history ($FIX/runs.json), rolled-back tags ($FIX/tags.json), commit lookup,
 # and PRs ($WORK/prs.json, [{head, title, url, state: OPEN | MERGED | CLOSED}]) in the REST shape.
 # Creating a PR fails when $WORK/refuse exists; $WORK/flaky fails it once before creating,
-# $WORK/flaky-after once after creating. A created PR's fields go to $WORK/created.
+# $WORK/flaky-after once after creating. A created PR's fields go to $WORK/created. Merging fails
+# with $WORK/merge-refuse, once with $WORK/merge-flaky; deleted branches go to $WORK/deleted.
 mkdir "$work/bin"
 cat >"$work/bin/gh" <<'EOF'
 #!/usr/bin/env bash
@@ -65,6 +66,13 @@ case $path in
         for k in "${!field[@]}"; do printf '%s=%s\n' "$k" "${field[$k]}"; done >"$WORK/created"
         [[ -f $WORK/flaky-after ]] && rm "$WORK/flaky-after" && exit 1
         jq -n --arg u "$url" '{html_url: $u}' | jq -r "$expr" ;;
+    */pulls/*/merge)
+        [[ -f $WORK/merge-refuse ]] && exit 1
+        [[ -f $WORK/merge-flaky ]] && rm "$WORK/merge-flaky" && exit 1
+        n=${path%/merge} && n=${n##*/}
+        jq --arg u "https://example.test/pr/$n" 'map(if .url == $u then .state = "MERGED" else . end)' \
+            "$WORK/prs.json" >"$WORK/prs.new" && mv "$WORK/prs.new" "$WORK/prs.json" ;;
+    */git/refs/heads/*) echo "${path#*/git/refs/heads/}" >>"$WORK/deleted" ;;
     *) exit 1 ;;
 esac
 EOF
@@ -142,7 +150,8 @@ commit() { # file content message → sha
     g add "$1" && g commit -qm "$3" && g rev-parse HEAD
 }
 fresh() { # main: F (base), G (good), two feature commits, X (bad)
-    rm -rf "$work/origin.git" "$work/clone" "$work/prs.json" "$work/created" "$work/refuse" "$work/flaky" "$work/flaky-after"
+    rm -rf "$work/origin.git" "$work/clone" "$work/prs.json" "$work/created" "$work/refuse" "$work/flaky" "$work/flaky-after" \
+        "$work/merge-refuse" "$work/merge-flaky" "$work/deleted"
     git init -q --bare -b main "$work/origin.git"
     git clone -q "$work/origin.git" "$work/clone" 2>/dev/null
     g config user.name test && g config user.email test@example.test
@@ -179,10 +188,27 @@ remote log -1 --format=%B "$(pr_branch)" | grep -qx "Rollback-of: $X" &&
 result "ROLL-8 the commit carries both trailers" $?
 grep -qx base=main "$work/created" && grep -q "feature part 1" "$work/created"
 result "ROLL-8 the PR goes into the deploy branch and lists the commits" $?
+same "$(jq -r '.[0].state' "$work/prs.json")" MERGED && grep -q "Merged https://example.test/pr/1" "$work/log" &&
+    same "$(cat "$work/deleted")" "$(pr_branch)"
+result "ROLL-15 the PR is merged at once and its branch deleted" $?
 revert
 result "ROLL-10 a second run succeeds" $?
 same "$(prs)" 1
 result "ROLL-10 a second run opens no second PR" $?
+
+fresh
+touch "$work/merge-flaky"
+revert && same "$(jq -r '.[0].state' "$work/prs.json")" MERGED
+result "ROLL-15 a refused merge is tried once more" $?
+
+fresh
+touch "$work/merge-refuse"
+! revert && grep -q "is open but did not merge: merge it by hand" "$work/log" &&
+    same "$(jq -r '.[0].state' "$work/prs.json")" OPEN
+result "ROLL-15 a merge refused twice: fails, the PR stays open" $?
+rm "$work/merge-refuse"
+revert && same "$(prs)" 1 && same "$(jq -r '.[0].state' "$work/prs.json")" MERGED
+result "ROLL-15 re-running the job merges the open PR" $?
 
 fresh
 commit d.txt later "after the release" >/dev/null
@@ -257,6 +283,7 @@ result "ROLL-14 merged revert to another release: fails with the rest by hand" $
 
 fresh
 revert
+jq 'map(.state = "OPEN")' "$work/prs.json" >"$work/prs.new" && mv "$work/prs.new" "$work/prs.json" # its merge failed
 ! revert "$F" && grep -q "close it and re-run this job" "$work/log" && same "$(prs)" 1
 result "ROLL-14 open PR to another release: fails, no second PR" $?
 jq 'map(.state = "CLOSED")' "$work/prs.json" >"$work/prs.new" && mv "$work/prs.new" "$work/prs.json"
