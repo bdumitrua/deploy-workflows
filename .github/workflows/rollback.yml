@@ -1,0 +1,197 @@
+# Roll a project's production back: redeploy the release before its last
+# deploy from the images already in ghcr.io, then open a PR that reverts the
+# deploy branch to that release. Usage and behavior: this repo's README, «Откат».
+name: rollback
+
+on:
+  workflow_call:
+    inputs:
+      project: { type: string, required: true }
+      # Commit of an earlier successful deploy to go back to; empty: the release before the last deploy.
+      to: { type: string, required: false, default: "" }
+    secrets:
+      DEPLOY_HOST: { required: true }
+      DEPLOY_PORT: { required: true }
+      DEPLOY_KEY: { required: true }
+      DEPLOY_KNOWN_HOSTS: { required: true }
+
+jobs:
+  plan:
+    runs-on: ubuntu-24.04
+    permissions: { actions: read, contents: read }
+    outputs:
+      bad: ${{ steps.plan.outputs.bad }}
+      good: ${{ steps.plan.outputs.good }}
+      branch: ${{ steps.plan.outputs.branch }}
+      undone: ${{ steps.plan.outputs.undone }}
+    steps:
+      - id: plan
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TO: ${{ inputs.to }}
+        run: |
+          fail() {
+              echo "::error::$*"
+              exit 1
+          }
+          api() { gh api "repos/$GITHUB_REPOSITORY/$1" "${@:2}"; }
+          workflow=deploy.yml # the project's deploy workflow: its run history says what was deployed
+
+          # Every run of the deploy workflow, the latest attempt first (a re-run counts from its new start)
+          runs=$(api "actions/workflows/$workflow/runs?per_page=100" --paginate \
+              --jq '.workflow_runs[] | {sha: .head_sha, branch: .head_branch, status, conclusion, started: .run_started_at}' |
+              jq -s 'sort_by(.started) | reverse')
+          [[ $(jq '[.[] | select(.status != "completed")] | length' <<<"$runs") == 0 ]] ||
+              fail "a deploy is running or queued: roll back after it ends"
+          # A failed run may have changed the server too; a cancelled or skipped one did not get there
+          deployed=$(jq '[.[] | select(.conclusion == "success" or .conclusion == "failure")]' <<<"$runs")
+          bad=$(jq -r '.[0].sha // empty' <<<"$deployed")
+          [[ -n $bad ]] || fail "$workflow has no finished deploy to roll back"
+          branch=$(jq -r '.[0].branch' <<<"$deployed")
+
+          # Releases an earlier rollback undid are never a target again
+          rolled=$(api "git/matching-refs/tags/rolled-back/" --paginate --jq '.[].ref' |
+              sed 's|^refs/tags/rolled-back/||' | jq -R . | jq -s .)
+          if [[ -n $TO ]]; then
+              [[ $TO =~ ^[0-9a-f]{7,40}$ ]] || fail "to must be a commit SHA"
+              good=$(api "commits/$TO" --jq .sha) || fail "no commit $TO in $GITHUB_REPOSITORY"
+              jq -e --arg s "$good" 'any(.[]; .sha == $s and .conclusion == "success")' <<<"$deployed" >/dev/null ||
+                  fail "$good was never deployed successfully, so its images may not exist"
+              [[ $good != "$bad" ]] || fail "$good is the last deploy itself"
+          else
+              good=$(jq -r --arg bad "$bad" --argjson rolled "$rolled" \
+                  'first(.[] | select(.conclusion == "success" and .sha != $bad and (.sha | IN($rolled[]) | not))) | .sha' \
+                  <<<"$deployed")
+              [[ -n $good ]] || fail "no successful deploy before $bad to roll back to"
+          fi
+          # Every release deployed after the target's last successful deploy is undone
+          undone=$(jq -r --arg good "$good" \
+              '(map(.sha == $good and .conclusion == "success") | index(true)) as $i
+               | [.[:$i][].sha | select(. != $good)] | unique | join(" ")' <<<"$deployed")
+
+          {
+              echo "bad=$bad"
+              echo "good=$good"
+              echo "branch=$branch"
+              echo "undone=$undone"
+          } >>"$GITHUB_OUTPUT"
+          echo "Rolling back $bad (deployed from $branch) to $good" | tee -a "$GITHUB_STEP_SUMMARY"
+
+  # Nested call: the tag @v1 moves together with this file.
+  deploy:
+    needs: plan
+    uses: bdumitrua/deploy-workflows/.github/workflows/deploy.yml@v1
+    # deploy.yml asks for packages: write; with ref it pushes nothing
+    permissions: { contents: read, packages: write }
+    with:
+      project: ${{ inputs.project }}
+      images: "[]" # unused: with ref nothing is built
+      ref: ${{ needs.plan.outputs.good }}
+    secrets:
+      DEPLOY_HOST: ${{ secrets.DEPLOY_HOST }}
+      DEPLOY_PORT: ${{ secrets.DEPLOY_PORT }}
+      DEPLOY_KEY: ${{ secrets.DEPLOY_KEY }}
+      DEPLOY_KNOWN_HOSTS: ${{ secrets.DEPLOY_KNOWN_HOSTS }}
+
+  revert:
+    needs: [plan, deploy]
+    runs-on: ubuntu-24.04
+    permissions: { contents: write, pull-requests: write }
+    env:
+      GH_TOKEN: ${{ github.token }}
+      BAD: ${{ needs.plan.outputs.bad }}
+      GOOD: ${{ needs.plan.outputs.good }}
+      BRANCH: ${{ needs.plan.outputs.branch }}
+      UNDONE: ${{ needs.plan.outputs.undone }}
+    steps:
+      # The next rollback skips these releases when it picks one to go back to
+      - name: Mark the undone releases
+        shell: bash
+        run: |
+          for sha in $UNDONE; do
+              gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/rolled-back/$sha" --silent 2>/dev/null ||
+                  gh api "repos/$GITHUB_REPOSITORY/git/refs" -f ref="refs/tags/rolled-back/$sha" -f sha="$sha" --silent
+          done
+
+      # Keeps the token in .git/config for the push below; no other action runs after it
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { ref: "${{ needs.plan.outputs.branch }}", fetch-depth: 0 }
+
+      - name: Open the revert PR
+        shell: bash
+        run: |
+          fail() {
+              echo "::error::$*"
+              exit 1
+          }
+          head=rollback/${BAD:0:12}
+          title="revert: roll back to ${GOOD:0:7}"
+          # Workflow files stay: GitHub refuses a GITHUB_TOKEN push that changes them,
+          # and reverting them could remove the rollback button itself
+          paths=(-- . ':(exclude).github/workflows')
+          by_hand() { # from: the command that brings the branch from <from> to GOOD
+              echo "production already runs $GOOD; revert $BRANCH by hand:" \
+                  "git diff --binary $1 $GOOD -- . ':(exclude).github/workflows' | git apply --3way"
+          }
+
+          # An earlier rollback of BAD: done if it went to GOOD; another target leaves the rest by hand
+          earlier=$(git log -1 --format=%B --grep="^Rollback-of: $BAD$" HEAD)
+          if [[ -n $earlier ]]; then
+              earlier_to=$(sed -n 's/^Rollback-to: //p' <<<"$earlier")
+              [[ $earlier_to == "$GOOD" ]] && echo "$BRANCH already reverts $BAD to $GOOD" && exit 0
+              fail "$BRANCH already reverts $BAD to ${earlier_to:-another release}; $(by_hand "${earlier_to:-$BAD}")"
+          fi
+          prs=$(gh pr list -R "$GITHUB_REPOSITORY" --head "$head" --state all --json state,title,url)
+          same=$(jq -r --arg t "$title" 'map(select(.title == $t)) | .[0].url // empty' <<<"$prs")
+          other=$(jq -r --arg t "$title" 'map(select(.title != $t and .state != "CLOSED")) | .[0].url // empty' <<<"$prs")
+          [[ -n $same ]] && echo "The revert PR exists: $same" && exit 0
+          [[ -z $other ]] || fail "$other reverts $BAD to another release: close it and re-run this job, or $(by_hand "$BAD")"
+          git merge-base --is-ancestor "$BAD" HEAD 2>/dev/null || fail "$BAD is no longer on $BRANCH: $(by_hand "$BAD")"
+          git merge-base --is-ancestor "$GOOD" "$BAD" || fail "$GOOD is not an ancestor of $BAD: $(by_hand "$BAD")"
+          if git diff --quiet "$GOOD" "$BAD" "${paths[@]}"; then
+              echo "$GOOD and $BAD differ in no file outside .github/workflows: nothing to revert"
+              exit 0
+          fi
+
+          # The patch applies backwards: the branch holds its result already (a revert done by hand)
+          if git diff --binary "$BAD" "$GOOD" "${paths[@]}" | git apply --reverse --check 2>/dev/null; then
+              echo "$BRANCH has these changes reverted already"
+              exit 0
+          fi
+
+          # Reverse every change from GOOD to BAD on top of the branch; commits after BAD stay
+          git switch -q -c "$head"
+          git diff --binary "$BAD" "$GOOD" "${paths[@]}" | git apply --3way --index ||
+              fail "$BRANCH changed the same lines after $BAD: $(by_hand "$BAD")"
+          if git diff --cached --quiet; then
+              echo "$BRANCH has these changes reverted already"
+              exit 0
+          fi
+          list=$(git log --no-merges --format='- %h %s' "$GOOD..$BAD")
+          git -c user.name='github-actions[bot]' \
+              -c user.email='41898282+github-actions[bot]@users.noreply.github.com' \
+              commit -q -F - <<EOF
+          $title
+
+          Production was rolled back from $BAD to $GOOD.
+          This reverts what these commits changed outside .github/workflows:
+          $list
+
+          Rollback-of: $BAD
+          Rollback-to: $GOOD
+          EOF
+          # The branch belongs to this rollback: a retry after a failed PR step replaces it
+          git push -q --force origin "$head"
+
+          body="Production already runs \`$GOOD\`: a rollback deployed it in place of \`$BAD\`.
+
+          Merging brings \`$BRANCH\` in line with production by reverting what these commits changed:
+
+          $list
+
+          Files in \`.github/workflows\` are left as they are: GitHub does not let a workflow change them.
+          Database migrations are not reverted. To bring these changes back later, revert this PR's commit and fix on top.
+          No checks run here: GitHub starts no workflows for changes made with GITHUB_TOKEN."
+          gh pr create -R "$GITHUB_REPOSITORY" --base "$BRANCH" --head "$head" --title "$title" --body "$body" ||
+              fail "no PR opened. If GitHub refused, allow «Allow GitHub Actions to create and approve pull requests» in Settings → Actions → General, then re-run this job"
