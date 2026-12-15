@@ -7,6 +7,8 @@ on:
     inputs:
       project: { type: string, required: true }
       images: { type: string, required: true } # JSON: [{name, context, file?, target?, args?, contexts?}]
+      # Full SHA of a commit deployed before: hand its images to the gate, build nothing (rollback.yml).
+      ref: { type: string, required: false, default: "" }
     secrets:
       DEPLOY_HOST: { required: true }
       DEPLOY_PORT: { required: true }
@@ -24,12 +26,19 @@ jobs:
     concurrency: deploy-${{ inputs.project }}
     env:
       PROJECT: ${{ inputs.project }}
-      TAG: ${{ github.sha }}
+      TAG: ${{ inputs.ref || github.sha }}
     steps:
+      - name: Check ref
+        if: inputs.ref
+        shell: bash
+        run: |
+          [[ $TAG =~ ^[0-9a-f]{40}$ ]] || { echo "::error::ref must be a full 40-character commit SHA"; exit 1; }
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with: { persist-credentials: false }
+        with: { ref: "${{ env.TAG }}", persist-credentials: false }
 
+      # With ref the images exist already: if one does not, the gate's pull fails before anything restarts.
       - name: Write bake file
+        if: ${{ !inputs.ref }}
         shell: bash
         env:
           IMAGES: ${{ inputs.images }}
@@ -49,11 +58,13 @@ jobs:
               } | with_entries(select(.value != null))}) | from_entries)
           }' <<<"$IMAGES" >"$RUNNER_TEMP/bake.json"
 
-      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+      - if: ${{ !inputs.ref }}
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with: { registry: ghcr.io, username: "${{ github.actor }}", password: "${{ github.token }}" }
-      # A re-run (rollback) deploys the images already pushed for this commit
+      # A re-run deploys the images already pushed for this commit
       # instead of rebuilding them on newer base images.
       - name: Find missing images
+        if: ${{ !inputs.ref }}
         id: missing
         shell: bash
         run: |
