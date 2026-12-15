@@ -141,6 +141,16 @@ jobs:
                   state: (if .merged_at then "MERGED" elif .state == "open" then "OPEN" else "CLOSED" end)}]'
           }
           open_pr() { api pulls -f title="$title" -f head="$head" -f base="$BRANCH" -f body="$body" --jq .html_url; }
+          # Merged at once with a merge commit (owner): an open revert PR leaves the branch ahead of
+          # production, and the next deploy would ship the broken code again. GitHub may need a moment
+          # after opening a PR before it merges.
+          merge_pr() { # url
+              local merge=(api "pulls/${1##*/}/merge" -X PUT -f merge_method=merge --silent)
+              "${merge[@]}" || { sleep 10 && "${merge[@]}"; } ||
+                  fail "$1 is open but did not merge: merge it by hand, or close it and re-run this job"
+              api "git/refs/heads/$head" -X DELETE --silent || echo "::warning::branch $head is left on GitHub"
+              echo "Merged $1"
+          }
 
           # An earlier rollback of BAD: done if it went to GOOD; another target leaves the rest by hand
           earlier=$(git log -1 --format=%B --grep="^Rollback-of: $BAD$" HEAD)
@@ -150,9 +160,12 @@ jobs:
               fail "$BRANCH already reverts $BAD to ${earlier_to:-another release}; $(by_hand "${earlier_to:-$BAD}")"
           fi
           prs=$(head_prs)
-          same=$(jq -r --arg t "$title" 'map(select(.title == $t)) | .[0].url // empty' <<<"$prs")
+          same=$(jq -r --arg t "$title" 'map(select(.title == $t)) | .[0] // empty | "\(.state) \(.url)"' <<<"$prs")
           other=$(jq -r --arg t "$title" 'map(select(.title != $t and .state != "CLOSED")) | .[0].url // empty' <<<"$prs")
-          [[ -n $same ]] && echo "The revert PR exists: $same" && exit 0
+          if [[ -n $same ]]; then # an earlier run opened it: merge it if it is still open; closed means declined
+              if [[ $same == OPEN* ]]; then merge_pr "${same#* }"; else echo "The revert PR is ${same%% *}: ${same#* }"; fi
+              exit 0
+          fi
           [[ -z $other ]] || fail "$other reverts $BAD to another release: close it and re-run this job, or $(by_hand "$BAD")"
           git merge-base --is-ancestor "$BAD" HEAD 2>/dev/null || fail "$BAD is no longer on $BRANCH: $(by_hand "$BAD")"
           git merge-base --is-ancestor "$GOOD" "$BAD" || fail "$GOOD is not an ancestor of $BAD: $(by_hand "$BAD")"
@@ -193,7 +206,7 @@ jobs:
 
           body="Production already runs \`$GOOD\`: a rollback deployed it in place of \`$BAD\`.
 
-          Merging brings \`$BRANCH\` in line with production by reverting what these commits changed:
+          The rollback merges this PR right away: it brings \`$BRANCH\` in line with production by reverting what these commits changed:
 
           $list
 
@@ -209,3 +222,4 @@ jobs:
                   fail "no PR opened. If GitHub refused, allow «Allow GitHub Actions to create and approve pull requests» in Settings → Actions → General, then re-run this job"
           fi
           echo "Opened $url"
+          merge_pr "$url"
