@@ -25,45 +25,51 @@ cut_run "- name: Open the revert PR" >"$work/revert.sh"
     exit 1
 }
 
-# Fake gh. api: run history ($FIX/runs.json), rolled-back tags ($FIX/tags.json), commit lookup.
-# pr list: the PRs in $WORK/prs.json from that head. pr create: adds an open one, saves its arguments.
+# Fake gh api: run history ($FIX/runs.json), rolled-back tags ($FIX/tags.json), commit lookup,
+# and PRs ($WORK/prs.json, [{head, title, url, state: OPEN | MERGED | CLOSED}]) in the REST shape.
+# Creating a PR fails when $WORK/refuse exists; $WORK/flaky fails it once before creating,
+# $WORK/flaky-after once after creating. A created PR's fields go to $WORK/created.
 mkdir "$work/bin"
 cat >"$work/bin/gh" <<'EOF'
 #!/usr/bin/env bash
-if [[ $1 == api ]]; then
-    path=$2 expr=.
-    shift 2
-    while (($#)); do
-        [[ $1 == --jq ]] && expr=$2 && shift
-        shift
-    done
-    case $path in
-        */actions/workflows/*) jq -rc "$expr" "$FIX/runs.json" ;;
-        */git/matching-refs/*) jq -rc "$expr" "$FIX/tags.json" ;;
-        */commits/*)
-            sha=$(jq -r --arg p "${path##*/}" '.workflow_runs[].head_sha | select(startswith($p))' "$FIX/runs.json" | head -1)
-            [[ -n $sha ]] || exit 1
-            jq -n --arg s "$sha" '{sha: $s}' | jq -r "$expr" ;;
-        *) exit 1 ;;
+[[ $1 == api ]] || exit 1
+path=$2 expr=.
+declare -A field
+shift 2
+while (($#)); do
+    case $1 in
+        --jq) expr=$2 && shift ;;
+        -f) field[${2%%=*}]=${2#*=} && shift ;;
     esac
-    exit
-fi
-verb=$2 args=("$@")
-for i in "${!args[@]}"; do
-    [[ ${args[i]} == --head ]] && head=${args[i + 1]}
-    [[ ${args[i]} == --title ]] && title=${args[i + 1]}
+    shift
 done
 [[ -f $WORK/prs.json ]] || echo '[]' >"$WORK/prs.json"
-case $verb in
-    list) jq --arg h "$head" '[.[] | select(.head == $h) | {state, title, url}]' "$WORK/prs.json" ;;
-    create)
+case $path in
+    */actions/workflows/*) jq -rc "$expr" "$FIX/runs.json" ;;
+    */git/matching-refs/*) jq -rc "$expr" "$FIX/tags.json" ;;
+    */commits/*)
+        sha=$(jq -r --arg p "${path##*/}" '.workflow_runs[].head_sha | select(startswith($p))' "$FIX/runs.json" | head -1)
+        [[ -n $sha ]] || exit 1
+        jq -n --arg s "$sha" '{sha: $s}' | jq -r "$expr" ;;
+    */pulls\?*)
+        head=${path#*head=*:} && head=${head%%&*}
+        jq --arg h "$head" '[.[] | select(.head == $h) | {title, html_url: .url,
+            state: (if .state == "OPEN" then "open" else "closed" end),
+            merged_at: (if .state == "MERGED" then "2026-12-15T00:00:00Z" else null end)}]' "$WORK/prs.json" | jq -rc "$expr" ;;
+    */pulls)
         [[ -f $WORK/refuse ]] && exit 1
-        jq --arg h "$head" --arg t "$title" '. + [{head: $h, state: "OPEN", title: $t, url: "https://example.test/pr/\(length + 1)"}]' \
+        [[ -f $WORK/flaky ]] && rm "$WORK/flaky" && exit 1
+        url=https://example.test/pr/$(($(jq length "$WORK/prs.json") + 1))
+        jq --arg h "${field[head]}" --arg t "${field[title]}" --arg u "$url" '. + [{head: $h, title: $t, url: $u, state: "OPEN"}]' \
             "$WORK/prs.json" >"$WORK/prs.new" && mv "$WORK/prs.new" "$WORK/prs.json"
-        printf '%s\n' "$@" >"$WORK/created" ;;
+        for k in "${!field[@]}"; do printf '%s=%s\n' "$k" "${field[$k]}"; done >"$WORK/created"
+        [[ -f $WORK/flaky-after ]] && rm "$WORK/flaky-after" && exit 1
+        jq -n --arg u "$url" '{html_url: $u}' | jq -r "$expr" ;;
+    *) exit 1 ;;
 esac
 EOF
-chmod +x "$work/bin/gh"
+printf '#!/bin/sh\n' >"$work/bin/sleep" # the step waits before its second try
+chmod +x "$work/bin/gh" "$work/bin/sleep"
 
 passed=0 failed=0
 result() { # name, 0 for pass
@@ -136,7 +142,7 @@ commit() { # file content message → sha
     g add "$1" && g commit -qm "$3" && g rev-parse HEAD
 }
 fresh() { # main: F (base), G (good), two feature commits, X (bad)
-    rm -rf "$work/origin.git" "$work/clone" "$work/prs.json" "$work/created" "$work/refuse"
+    rm -rf "$work/origin.git" "$work/clone" "$work/prs.json" "$work/created" "$work/refuse" "$work/flaky" "$work/flaky-after"
     git init -q --bare -b main "$work/origin.git"
     git clone -q "$work/origin.git" "$work/clone" 2>/dev/null
     g config user.name test && g config user.email test@example.test
@@ -171,7 +177,7 @@ result "ROLL-8 the PR branch is one commit on top of the deploy branch" $?
 remote log -1 --format=%B "$(pr_branch)" | grep -qx "Rollback-of: $X" &&
     remote log -1 --format=%B "$(pr_branch)" | grep -qx "Rollback-to: $G"
 result "ROLL-8 the commit carries both trailers" $?
-grep -qx main "$work/created" && grep -q "feature part 1" "$work/created"
+grep -qx base=main "$work/created" && grep -q "feature part 1" "$work/created"
 result "ROLL-8 the PR goes into the deploy branch and lists the commits" $?
 revert
 result "ROLL-10 a second run succeeds" $?
@@ -214,6 +220,16 @@ revert && same "$(prs)" 1
 result "ROLL-11 re-running the job opens the PR" $?
 
 fresh
+touch "$work/flaky"
+revert && same "$(prs)" 1 && grep -q "Opened https://example.test/pr/1" "$work/log"
+result "ROLL-11 a GitHub error on the first try: the second opens the PR" $?
+
+fresh
+touch "$work/flaky-after"
+revert && same "$(prs)" 1 && grep -q "Opened https://example.test/pr/1" "$work/log"
+result "ROLL-11 the first try opened the PR despite an error: no second PR" $?
+
+fresh
 revert "$X" && grep -q "nothing to revert" "$work/log" && same "$(prs)" 0
 result "ROLL-12 the same files: no PR" $?
 
@@ -246,6 +262,12 @@ result "ROLL-14 open PR to another release: fails, no second PR" $?
 jq 'map(.state = "CLOSED")' "$work/prs.json" >"$work/prs.new" && mv "$work/prs.new" "$work/prs.json"
 revert "$F" && same "$(prs)" 2 && same "$(remote rev-parse "$(pr_branch)^{tree}")" "$(g rev-parse "$F^{tree}")"
 result "ROLL-14 that PR closed: a new PR to the new release" $?
+
+fresh
+revert
+jq 'map(.state = "MERGED")' "$work/prs.json" >"$work/prs.new" && mv "$work/prs.new" "$work/prs.json"
+! revert "$F" && grep -q "reverts $X to another release" "$work/log" && same "$(prs)" 1
+result "ROLL-14 PR to another release merged without its trailer (a squash): fails, no second PR" $?
 
 echo "rollback: $passed passed, $failed failed"
 ((failed == 0))

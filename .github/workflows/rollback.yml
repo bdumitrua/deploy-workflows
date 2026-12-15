@@ -134,6 +134,13 @@ jobs:
               echo "production already runs $GOOD; revert $BRANCH by hand:" \
                   "git diff --binary $1 $GOOD -- . ':(exclude).github/workflows' | git apply --3way"
           }
+          # PRs go through the REST API: gh pr create (GraphQL) failed here once right after the push
+          api() { gh api "repos/$GITHUB_REPOSITORY/$1" "${@:2}"; }
+          head_prs() { # every PR from $head: [{title, url, state: OPEN | MERGED | CLOSED}]
+              api "pulls?head=${GITHUB_REPOSITORY%%/*}:$head&state=all" --jq '[.[] | {title, url: .html_url,
+                  state: (if .merged_at then "MERGED" elif .state == "open" then "OPEN" else "CLOSED" end)}]'
+          }
+          open_pr() { api pulls -f title="$title" -f head="$head" -f base="$BRANCH" -f body="$body" --jq .html_url; }
 
           # An earlier rollback of BAD: done if it went to GOOD; another target leaves the rest by hand
           earlier=$(git log -1 --format=%B --grep="^Rollback-of: $BAD$" HEAD)
@@ -142,7 +149,7 @@ jobs:
               [[ $earlier_to == "$GOOD" ]] && echo "$BRANCH already reverts $BAD to $GOOD" && exit 0
               fail "$BRANCH already reverts $BAD to ${earlier_to:-another release}; $(by_hand "${earlier_to:-$BAD}")"
           fi
-          prs=$(gh pr list -R "$GITHUB_REPOSITORY" --head "$head" --state all --json state,title,url)
+          prs=$(head_prs)
           same=$(jq -r --arg t "$title" 'map(select(.title == $t)) | .[0].url // empty' <<<"$prs")
           other=$(jq -r --arg t "$title" 'map(select(.title != $t and .state != "CLOSED")) | .[0].url // empty' <<<"$prs")
           [[ -n $same ]] && echo "The revert PR exists: $same" && exit 0
@@ -193,5 +200,12 @@ jobs:
           Files in \`.github/workflows\` are left as they are: GitHub does not let a workflow change them.
           Database migrations are not reverted. To bring these changes back later, revert this PR's commit and fix on top.
           No checks run here: GitHub starts no workflows for changes made with GITHUB_TOKEN."
-          gh pr create -R "$GITHUB_REPOSITORY" --base "$BRANCH" --head "$head" --title "$title" --body "$body" ||
-              fail "no PR opened. If GitHub refused, allow «Allow GitHub Actions to create and approve pull requests» in Settings → Actions → General, then re-run this job"
+          # Right after a push GitHub may answer with a server error, and the PR may exist anyway:
+          # wait, look for it, then try once more
+          if ! url=$(open_pr); then
+              sleep 10
+              url=$(head_prs | jq -r 'map(select(.state == "OPEN")) | .[0].url // empty') || url=
+              [[ -n $url ]] || url=$(open_pr) ||
+                  fail "no PR opened. If GitHub refused, allow «Allow GitHub Actions to create and approve pull requests» in Settings → Actions → General, then re-run this job"
+          fi
+          echo "Opened $url"
